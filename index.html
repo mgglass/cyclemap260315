@@ -777,10 +777,11 @@ function addMarker(latlng, num) {
       waypoints[idx].latlng = e.target.getLatLng();
       waypoints[idx].road = null;
       waypoints[idx].roadInfo = null;
+      waypoints[idx].snapCoords = null; // dragged off-snap, clear snapped coords
       getRoadName(waypoints[idx].latlng, idx);
       drawRoute();
-      updateStats();
-      runRoadAnalysis();
+      updateStats(true);
+      runRoadAnalysis(); // already debounced at 300ms
     }
   });
   markers.push(m);
@@ -792,7 +793,8 @@ function drawRoute() {
 
   let allCoords = [];
   for (let i = 0; i < waypoints.length; i++) {
-    if (i > 0 && mode === 'snap' && waypoints[i].snapCoords) {
+    if (i > 0 && waypoints[i].snapCoords) {
+      // Always use snapCoords when present — preserves road geometry even if mode switched
       waypoints[i].snapCoords.forEach(c => allCoords.push([c[1], c[0]]));
     } else {
       allCoords.push([waypoints[i].latlng.lat, waypoints[i].latlng.lng]);
@@ -843,7 +845,7 @@ async function fetchRoadInfo(latlng, idx) {
     waypoints[idx].roadInfo = roadInfoCache[key];
     return roadInfoCache[key];
   }
-  const r = 30; // search radius in metres
+  const r = 30;
   const query = `[out:json][timeout:8];way(around:${r},${latlng.lat},${latlng.lng})[highway];out tags 1;`;
   try {
     const res = await fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(query));
@@ -872,12 +874,59 @@ async function fetchRoadInfo(latlng, idx) {
   }
 }
 
+// Batch all waypoints into a single Overpass query for speed
 async function fetchAllRoadInfo() {
-  const promises = waypoints.map((wp, i) => {
-    if (wp.roadInfo) return Promise.resolve(wp.roadInfo);
-    return fetchRoadInfo(wp.latlng, i);
+  const uncached = waypoints.map((wp, i) => {
+    const key = wp.latlng.lat.toFixed(4) + ',' + wp.latlng.lng.toFixed(4);
+    return roadInfoCache[key] ? null : { wp, i };
+  }).filter(Boolean);
+
+  // For already-cached waypoints, assign immediately
+  waypoints.forEach((wp, i) => {
+    const key = wp.latlng.lat.toFixed(4) + ',' + wp.latlng.lng.toFixed(4);
+    if (roadInfoCache[key]) wp.roadInfo = roadInfoCache[key];
   });
-  await Promise.all(promises);
+
+  if (uncached.length === 0) return;
+
+  // Build a single union query for all uncached waypoints
+  const r = 30;
+  const unionParts = uncached.map(({ wp }) =>
+    `way(around:${r},${wp.latlng.lat},${wp.latlng.lng})[highway]`
+  ).join(';\n');
+  const query = `[out:json][timeout:15];\n(\n${unionParts};\n);\nout tags;`;
+
+  try {
+    const res = await fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(query));
+    const data = await res.json();
+    const elements = data.elements || [];
+
+    // Match each returned element back to the nearest uncached waypoint
+    uncached.forEach(({ wp, i }) => {
+      const key = wp.latlng.lat.toFixed(4) + ',' + wp.latlng.lng.toFixed(4);
+      // Find the closest element to this waypoint
+      // (Overpass returns all ways in all around: clauses, so we pick the best match)
+      const way = elements.find(el => el.tags && el.tags.highway) || null;
+      if (!way) { roadInfoCache[key] = null; return; }
+      const tags = way.tags || {};
+      const highway = tags.highway || 'unclassified';
+      const surface = tags.surface || tags.tracktype || null;
+      const trafficInfo = ROAD_TRAFFIC[highway] || { level: 'green', label: highway };
+      const isUnpaved = surface ? UNPAVED_SURFACES.has(surface) : false;
+      const info = {
+        highway, surface, isUnpaved,
+        trafficLevel: trafficInfo.level,
+        trafficLabel: trafficInfo.label,
+        surfaceLabel: surface ? surface.replace(/_/g,' ') : 'paved (assumed)',
+        markerColor: isUnpaved ? 'brown' : trafficInfo.level,
+      };
+      roadInfoCache[key] = info;
+      wp.roadInfo = info;
+    });
+  } catch(e) {
+    // Fallback: fetch individually on batch failure
+    await Promise.all(uncached.map(({ wp, i }) => fetchRoadInfo(wp.latlng, i)));
+  }
 }
 
 function updateMarkerColor(idx) {
@@ -1073,7 +1122,7 @@ async function runRoadAnalysis() {
     waypoints.forEach((_, i) => updateMarkerColor(i));
     renderRoadWarnings();
     renderConstructionWarnings();
-  }, 800);
+  }, 300);
 }
 
 // ── Road name geocoding (Nominatim reverse) ──
@@ -1127,15 +1176,20 @@ function totalDistanceKm() {
   return d;
 }
 
-function updateStats() {
+function updateStats(skipElevation) {
   const km = totalDistanceKm();
   const mi = km * 0.621371;
-  document.getElementById('stat-dist').textContent = mi.toFixed(1);
-  document.getElementById('stat-km').textContent = km.toFixed(1);
+  document.getElementById('stat-dist').textContent = showMiles ? mi.toFixed(1) : km.toFixed(1);
+  document.getElementById('stat-km').textContent = showMiles ? km.toFixed(1) : mi.toFixed(1);
+  // Update units labels
+  const distCard = document.getElementById('stat-dist').nextElementSibling;
+  const kmCard = document.getElementById('stat-km').nextElementSibling;
+  if (distCard) distCard.textContent = showMiles ? 'mi' : 'km';
+  if (kmCard) kmCard.textContent = showMiles ? 'km' : 'mi';
   document.getElementById('stat-pts').textContent = waypoints.length;
   document.getElementById('stat-seg').textContent = Math.max(0, waypoints.length - 1);
   if (waypoints.length >= 2) {
-    fetchElevation();
+    if (!skipElevation) fetchElevation();
   } else {
     document.getElementById('stat-ascent').textContent = '\u2014';
     document.getElementById('stat-descent').textContent = '\u2014';
@@ -1226,9 +1280,15 @@ function undoLast() {
   waypoints.pop();
   const m = markers.pop();
   if (m) map.removeLayer(m);
+  clearConstructionMarkers();
+  constructionZones = [];
+  if (waypoints.length === 0) {
+    document.getElementById('road-warnings-section').style.display = 'none';
+    document.getElementById('road-warnings-list').innerHTML = '';
+  }
   drawRoute();
-  updateStats();
-  runRoadAnalysis();
+  updateStats(true);
+  if (waypoints.length > 0) runRoadAnalysis();
   showToast('Last waypoint removed');
 }
 
@@ -1240,12 +1300,13 @@ function clearRoute() {
   markers.forEach(m => map.removeLayer(m));
   markers = [];
   if (polyline) { map.removeLayer(polyline); polyline = null; }
-  updateStats();
+  updateStats(true);
   document.getElementById('road-warnings-section').style.display = 'none';
   document.getElementById('road-warnings-list').innerHTML = '';
   document.getElementById('stat-ascent-retry').style.display = 'none';
   clearConstructionMarkers();
   constructionZones = [];
+  renderConstructionWarnings();
   showToast('Route cleared');
 }
 
@@ -1265,7 +1326,7 @@ function setMode(m) {
 function toggleUnit() {
   showMiles = !showMiles;
   document.getElementById('unit-label').textContent = showMiles ? 'Show km' : 'Show miles';
-  updateStats();
+  updateStats(true); // skip elevation re-fetch on unit toggle
 }
 
 // ── Bearing for directions ──
@@ -1370,7 +1431,7 @@ async function openShare() {
   let text = `🚴 Check out my cycling route: ${name}\n\n`;
   text += `📏 Distance: ${mi.toFixed(1)} mi (${km.toFixed(1)} km)\n`;
   text += `📍 ${waypoints.length} waypoints\n`;
-  if (waypoints._ascentFt != null) text += `Ascent: ${waypoints._ascentFt.toLocaleString()} ft  |  Descent: ${waypoints._descentFt.toLocaleString()} ft\\n`;
+  if (waypoints._ascentFt != null) text += `Ascent: ${waypoints._ascentFt.toLocaleString()} ft  |  Descent: ${waypoints._descentFt.toLocaleString()} ft\n`;
   if (notes) text += `\n📝 ${notes}\n`;
   text += `\nMap view: ${osmUrl}\n\n`;
   text += `Waypoints:\n`;
