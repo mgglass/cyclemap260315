@@ -894,21 +894,34 @@ async function fetchAllRoadInfo() {
   const unionParts = uncached.map(({ wp }) =>
     `way(around:${r},${wp.latlng.lat},${wp.latlng.lng})[highway]`
   ).join(';\n');
-  const query = `[out:json][timeout:15];\n(\n${unionParts};\n);\nout tags;`;
+  const query = `[out:json][timeout:15];\n(\n${unionParts};\n);\nout center tags;`;
 
   try {
     const res = await fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(query));
     const data = await res.json();
     const elements = data.elements || [];
 
-    // Match each returned element back to the nearest uncached waypoint
+    // Match each waypoint to its nearest returned element by proximity
     uncached.forEach(({ wp, i }) => {
       const key = wp.latlng.lat.toFixed(4) + ',' + wp.latlng.lng.toFixed(4);
-      // Find the closest element to this waypoint
-      // (Overpass returns all ways in all around: clauses, so we pick the best match)
-      const way = elements.find(el => el.tags && el.tags.highway) || null;
-      if (!way) { roadInfoCache[key] = null; return; }
-      const tags = way.tags || {};
+
+      // Find the highway element whose center is closest to this waypoint
+      let bestWay = null;
+      let bestDist = Infinity;
+      elements.forEach(el => {
+        if (!el.tags || !el.tags.highway) return;
+        const elLat = el.center ? el.center.lat : el.lat;
+        const elLng = el.center ? el.center.lon : el.lon;
+        if (elLat == null || elLng == null) return;
+        const d = haversine(
+          { lat: wp.latlng.lat, lng: wp.latlng.lng },
+          { lat: elLat, lng: elLng }
+        );
+        if (d < bestDist) { bestDist = d; bestWay = el; }
+      });
+
+      if (!bestWay) { roadInfoCache[key] = null; return; }
+      const tags = bestWay.tags || {};
       const highway = tags.highway || 'unclassified';
       const surface = tags.surface || tags.tracktype || null;
       const trafficInfo = ROAD_TRAFFIC[highway] || { level: 'green', label: highway };
@@ -1205,54 +1218,51 @@ function updateStats(skipElevation) {
 let elevDebounce = null;
 
 async function fetchElevation(force) {
-  // Build a representative sample of points along the full route
-  const pts = [];
-  for (let i = 0; i < waypoints.length; i++) {
-    if (mode === 'snap' && waypoints[i].snapCoords) {
-      const sc = waypoints[i].snapCoords;
-      const step = Math.max(1, Math.floor(sc.length / 10));
-      for (let j = 0; j < sc.length; j += step) pts.push([sc[j][1], sc[j][0]]);
-    } else {
-      pts.push([waypoints[i].latlng.lat, waypoints[i].latlng.lng]);
-    }
-  }
-  // Limit to 100 points (Open-Meteo max per request)
-  const sampled = pts.length <= 100 ? pts
-    : pts.filter((_, i) => i % Math.ceil(pts.length / 100) === 0);
-
-  // Show spinner immediately
+  // Show spinner immediately so the user knows something is happening
   document.getElementById('stat-ascent-spinner').style.display = 'inline';
   document.getElementById('stat-ascent').textContent = '\u2026';
   document.getElementById('stat-descent').textContent = '\u2026';
 
   clearTimeout(elevDebounce);
   elevDebounce = setTimeout(async () => {
-    try {
-      const lats = sampled.map(p => p[0]).join(',');
-      const lngs = sampled.map(p => p[1]).join(',');
+    // Sample points INSIDE the debounce so we always use the latest waypoints
+    const pts = [];
+    for (let i = 0; i < waypoints.length; i++) {
+      if (waypoints[i].snapCoords) {
+        const sc = waypoints[i].snapCoords;
+        const step = Math.max(1, Math.floor(sc.length / 10));
+        for (let j = 0; j < sc.length; j += step) pts.push([sc[j][1], sc[j][0]]);
+      } else {
+        pts.push([waypoints[i].latlng.lat, waypoints[i].latlng.lng]);
+      }
+    }
+    // Limit to 100 points (Open-Meteo max per request)
+    const sampled = pts.length <= 100 ? pts
+      : pts.filter((_, i) => i % Math.ceil(pts.length / 100) === 0);
 
-      // Use POST to avoid URL length limits on long routes
-      const res = await fetch('https://api.open-meteo.com/v1/elevation', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ latitude: sampled.map(p => p[0]), longitude: sampled.map(p => p[1]) })
-      });
+    if (sampled.length < 2) {
+      // Restore display if not enough points
+      document.getElementById('stat-ascent').textContent = '—';
+      document.getElementById('stat-descent').textContent = '—';
+      document.getElementById('stat-ascent-spinner').style.display = 'none';
+      return;
+    }
 
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const data = await res.json();
-      const elevs = data.elevation;
-      if (!elevs || elevs.length < 2) throw new Error('no elevation data returned');
-
-      // Sum up all positive gains (ascent) and losses (descent)
+    // Helper: compute ascent/descent from an array of elevation values
+    function calcElevStats(elevs) {
       let ascentM = 0, descentM = 0;
       for (let i = 1; i < elevs.length; i++) {
         const diff = elevs[i] - elevs[i-1];
         if (diff > 0) ascentM += diff;
         else descentM += Math.abs(diff);
       }
-      const ascentFt = Math.round(ascentM * 3.28084);
-      const descentFt = Math.round(descentM * 3.28084);
+      return {
+        ascentFt: Math.round(ascentM * 3.28084),
+        descentFt: Math.round(descentM * 3.28084),
+      };
+    }
 
+    function showElevResults(ascentFt, descentFt) {
       document.getElementById('stat-ascent').textContent = ascentFt.toLocaleString();
       document.getElementById('stat-descent').textContent = descentFt.toLocaleString();
       document.getElementById('stat-ascent-unit').style.display = 'inline';
@@ -1261,8 +1271,9 @@ async function fetchElevation(force) {
       document.getElementById('stat-ascent-retry').style.display = 'none';
       waypoints._ascentFt = ascentFt;
       waypoints._descentFt = descentFt;
-    } catch(e) {
-      // Show a retry button instead of silent '?'
+    }
+
+    function showElevError() {
       document.getElementById('stat-ascent').textContent = '—';
       document.getElementById('stat-descent').textContent = '—';
       document.getElementById('stat-ascent-spinner').style.display = 'none';
@@ -1271,6 +1282,49 @@ async function fetchElevation(force) {
       document.getElementById('stat-ascent-retry').style.display = 'inline';
       showToast('Elevation unavailable — tap ↻ to retry');
     }
+
+    // Primary: Open-Meteo elevation API (GET for short routes, POST for long ones)
+    try {
+      const latArr = sampled.map(p => p[0]);
+      const lngArr = sampled.map(p => p[1]);
+      let res;
+      if (sampled.length <= 30) {
+        res = await fetch(`https://api.open-meteo.com/v1/elevation?latitude=${latArr.join(',')}&longitude=${lngArr.join(',')}`);
+      } else {
+        res = await fetch('https://api.open-meteo.com/v1/elevation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ latitude: latArr, longitude: lngArr })
+        });
+      }
+      if (!res.ok) throw new Error('open-meteo HTTP ' + res.status);
+      const data = await res.json();
+      if (data.error) throw new Error('open-meteo: ' + (data.reason || 'unknown error'));
+      const elevs = data.elevation;
+      if (!Array.isArray(elevs) || elevs.length < 2) throw new Error('open-meteo: insufficient data');
+      const { ascentFt, descentFt } = calcElevStats(elevs);
+      showElevResults(ascentFt, descentFt);
+      return;
+    } catch(e) {
+      console.warn('Open-Meteo elevation failed, trying fallback:', e.message);
+    }
+
+    // Fallback: OpenTopoData SRTM 30m (GET, pipe-separated locations)
+    try {
+      const locations = sampled.map(p => `${p[0]},${p[1]}`).join('|');
+      const res = await fetch(`https://api.opentopodata.org/v1/srtm30m?locations=${locations}`);
+      if (!res.ok) throw new Error('opentopodata HTTP ' + res.status);
+      const data = await res.json();
+      if (data.status !== 'OK' || !data.results || data.results.length < 2) throw new Error('opentopodata: ' + (data.error || 'insufficient data'));
+      const elevs = data.results.map(r => r.elevation ?? 0);
+      const { ascentFt, descentFt } = calcElevStats(elevs);
+      showElevResults(ascentFt, descentFt);
+      return;
+    } catch(e) {
+      console.warn('OpenTopoData fallback also failed:', e.message);
+    }
+
+    showElevError();
   }, force ? 100 : 700);
 }
 
@@ -1390,7 +1444,6 @@ async function showDirections() {
   let cumKm = 0;
   for (let i = 0; i < waypoints.length; i++) {
     const road = waypoints[i].road || 'Unknown road';
-    const cumMi = cumKm * 0.621371;
     if (i === 0) {
       text += `START  Waypoint 1\n`;
       text += `       ${road}\n`;
@@ -1465,10 +1518,24 @@ function saveRoute() {
   showToast(`"${name}" saved!`);
 }
 
+function clearRouteNoConfirm() {
+  waypoints = [];
+  markers.forEach(m => map.removeLayer(m));
+  markers = [];
+  if (polyline) { map.removeLayer(polyline); polyline = null; }
+  updateStats(true);
+  document.getElementById('road-warnings-section').style.display = 'none';
+  document.getElementById('road-warnings-list').innerHTML = '';
+  document.getElementById('stat-ascent-retry').style.display = 'none';
+  clearConstructionMarkers();
+  constructionZones = [];
+  renderConstructionWarnings();
+}
+
 function loadRoute(id) {
   const route = savedRoutes.find(r => r.id === id);
   if (!route) return;
-  clearRoute();
+  clearRouteNoConfirm();
   setMode(route.mode || 'snap');
   route.waypoints.forEach((wp, i) => {
     const latlng = L.latLng(wp.lat, wp.lng);
